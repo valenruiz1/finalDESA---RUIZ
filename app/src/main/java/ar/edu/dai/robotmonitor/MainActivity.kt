@@ -19,6 +19,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import ar.edu.dai.robotmonitor.data.RemoteRobotRepository
+import ar.edu.dai.robotmonitor.local.RobotDatabase
 import ar.edu.dai.robotmonitor.ui.RobotUiState
 import ar.edu.dai.robotmonitor.ui.RobotViewModel
 
@@ -27,7 +28,7 @@ class MainActivity : ComponentActivity() {
         viewModelFactory {
             initializer {
                 val settings = MockSettings(applicationContext)
-                RobotViewModel(RemoteRobotRepository(ApiClient(settings)))
+                RobotViewModel(RemoteRobotRepository(ApiClient(settings), RobotDatabase.get(applicationContext)))
             }
         }
     }

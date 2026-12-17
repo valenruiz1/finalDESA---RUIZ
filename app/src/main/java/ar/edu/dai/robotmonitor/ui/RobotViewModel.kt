@@ -5,21 +5,42 @@ import androidx.lifecycle.viewModelScope
 import ar.edu.dai.robotmonitor.data.RobotRepository
 import ar.edu.dai.robotmonitor.remote.RobotDto
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+enum class FleetStatus { INITIAL_LOADING, READY, EMPTY, ERROR_WITHOUT_DATA, ERROR_WITH_DATA }
+
 data class RobotUiState(
     val robots: List<RobotDto> = emptyList(),
-    val loading: Boolean = false,
-    val message: String = "Sin información",
+    val cacheResolved: Boolean = false,
+    val initialized: Boolean = false,
+    val refreshing: Boolean = false,
+    val fleetError: Boolean = false,
     val result: String = "Sin solicitudes",
     val search: String = "",
     val operatorLoading: Boolean = false,
     val operatorMessage: String = "Sin consulta"
 ) {
+    val loading: Boolean get() = refreshing || !cacheResolved
+    val fleetStatus: FleetStatus get() = when {
+        !cacheResolved -> FleetStatus.INITIAL_LOADING
+        fleetError -> if (initialized) FleetStatus.ERROR_WITH_DATA else FleetStatus.ERROR_WITHOUT_DATA
+        !initialized -> FleetStatus.INITIAL_LOADING
+        robots.isEmpty() -> FleetStatus.EMPTY
+        else -> FleetStatus.READY
+    }
+    val message: String get() = when (fleetStatus) {
+        FleetStatus.INITIAL_LOADING -> "Cargando flota..."
+        FleetStatus.READY -> "Consulta finalizada"
+        FleetStatus.EMPTY -> "Flota vacía confirmada"
+        FleetStatus.ERROR_WITHOUT_DATA -> "No se pudo cargar la flota. Sin información almacenada."
+        FleetStatus.ERROR_WITH_DATA -> "No se pudo actualizar la flota. Se conserva la última información almacenada."
+    }
+
     val visibleRobots: List<RobotDto>
         get() = robots.filter {
             it.name.contains(search, ignoreCase = true) || it.id.contains(search, ignoreCase = true)
@@ -30,8 +51,28 @@ class RobotViewModel(private val repository: RobotRepository) : ViewModel() {
     private val _state = MutableStateFlow(RobotUiState())
     val state: StateFlow<RobotUiState> = _state.asStateFlow()
 
+    private var observation: Job? = null
+
     init {
+        observar()
         actualizar()
+    }
+
+    private fun observar() {
+        if (observation?.isActive == true) return
+        observation = viewModelScope.launch {
+            try {
+                repository.observarFlota().collect { snapshot ->
+                    _state.update {
+                        it.copy(robots = snapshot.robots, initialized = snapshot.initialized, cacheResolved = true)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(cacheResolved = true, fleetError = true) }
+            }
+        }
     }
 
     fun buscar(search: String) {
@@ -39,18 +80,18 @@ class RobotViewModel(private val repository: RobotRepository) : ViewModel() {
     }
 
     fun actualizar() {
-        if (_state.value.loading) return
-        _state.update { it.copy(loading = true) }
+        if (_state.value.refreshing) return
+        observar()
+        _state.update { it.copy(refreshing = true, fleetError = false) }
         viewModelScope.launch {
             try {
-                val robots = repository.obtenerRobots()
-                _state.update { it.copy(robots = robots, message = "Consulta finalizada") }
+                repository.actualizarFlota()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _state.update { it.copy(robots = emptyList(), message = "Sin robots") }
+                _state.update { it.copy(fleetError = true) }
             } finally {
-                _state.update { it.copy(loading = false) }
+                _state.update { it.copy(refreshing = false) }
             }
         }
     }

@@ -1,0 +1,154 @@
+package ar.edu.dai.robotmonitor.ui
+
+import ar.edu.dai.robotmonitor.data.*
+import ar.edu.dai.robotmonitor.remote.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.test.*
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class RobotViewModelTest {
+    private val dispatcher = StandardTestDispatcher()
+    private val robot = RobotDto("R01", "Atlas", "Recepción", 65, "IDLE", 123L)
+    @Before fun setup() { Dispatchers.setMain(dispatcher) }
+    @After fun teardown() { Dispatchers.resetMain() }
+
+    private class Fake : RobotRepository {
+        val snapshots = MutableSharedFlow<Flota>(replay = 1)
+        var refresh: suspend () -> Unit = {}
+        var operator: suspend () -> OperadorConOrigen = {
+            OperadorConOrigen(OperatorDto(1, "Demo", "demo"), "Mock local")
+        }
+        var calls = 0
+        var operatorCalls = 0
+        var requested = ""
+        var reply = OperationReply(true, "ok")
+        var observationFails = false
+        override fun observarFlota(): Flow<Flota> = flow {
+            if (observationFails) error("database unavailable")
+            emitAll(snapshots)
+        }
+        override suspend fun actualizarFlota() { calls++; refresh() }
+        override suspend fun solicitarOperacion(id: String): OperationReply { requested = id; return reply }
+        override suspend fun consultarOperador(): OperadorConOrigen { operatorCalls++; return operator() }
+    }
+
+    @Test fun failedRefreshKeepsLastFleet() = runTest(dispatcher) {
+        val repo = Fake()
+        repo.snapshots.emit(Flota(listOf(robot), true))
+        val vm = RobotViewModel(repo)
+        runCurrent()
+        repo.refresh = { error("offline") }
+        vm.actualizar()
+        runCurrent()
+        assertEquals(listOf(robot), vm.state.value.robots)
+        assertEquals(FleetStatus.ERROR_WITH_DATA, vm.state.value.fleetStatus)
+        assertFalse(vm.state.value.loading)
+        assertEquals(2, repo.calls)
+    }
+
+    @Test fun confirmedEmptySurvivesNewViewModelAndFailedRefresh() = runTest(dispatcher) {
+        val repo = Fake()
+        repo.snapshots.emit(Flota(emptyList(), true))
+        repo.refresh = { error("offline") }
+        val vm = RobotViewModel(repo)
+        runCurrent()
+        assertTrue(vm.state.value.robots.isEmpty())
+        assertTrue(vm.state.value.initialized)
+        assertEquals(FleetStatus.ERROR_WITH_DATA, vm.state.value.fleetStatus)
+        repo.refresh = { repo.snapshots.emit(Flota(emptyList(), true)) }
+        vm.actualizar()
+        runCurrent()
+        assertEquals(FleetStatus.EMPTY, vm.state.value.fleetStatus)
+    }
+
+    @Test fun firstFailureWaitsForUnresolvedCache() = runTest(dispatcher) {
+        val repo = Fake()
+        repo.refresh = { error("offline") }
+        val vm = RobotViewModel(repo)
+        assertEquals(FleetStatus.INITIAL_LOADING, vm.state.value.fleetStatus)
+        runCurrent()
+        assertTrue(vm.state.value.loading)
+        assertEquals(FleetStatus.INITIAL_LOADING, vm.state.value.fleetStatus)
+        repo.snapshots.emit(Flota(emptyList(), false))
+        runCurrent()
+        assertFalse(vm.state.value.loading)
+        assertEquals(FleetStatus.ERROR_WITHOUT_DATA, vm.state.value.fleetStatus)
+    }
+
+    @Test fun refreshDoesNotSupplyFleetAndDuplicateRefreshIsIgnored() = runTest(dispatcher) {
+        val repo = Fake()
+        val gate = CompletableDeferred<Unit>()
+        repo.refresh = { gate.await() }
+        val vm = RobotViewModel(repo)
+        vm.actualizar()
+        runCurrent()
+        assertEquals(1, repo.calls)
+        repo.snapshots.emit(Flota(listOf(robot), true))
+        runCurrent()
+        assertEquals(listOf(robot), vm.state.value.robots)
+        assertTrue(vm.state.value.loading)
+        vm.buscar("aTlAs")
+        assertEquals(listOf(robot), vm.state.value.visibleRobots)
+        vm.buscar("r01")
+        assertEquals(listOf(robot), vm.state.value.visibleRobots)
+        vm.buscar("missing")
+        assertTrue(vm.state.value.visibleRobots.isEmpty())
+        gate.complete(Unit)
+        runCurrent()
+        assertFalse(vm.state.value.loading)
+        vm.actualizar()
+        runCurrent()
+        assertEquals(2, repo.calls)
+    }
+
+    @Test fun observationFailureIsHandledAndManualRetryRestartsIt() = runTest(dispatcher) {
+        val repo = Fake()
+        repo.observationFails = true
+        val vm = RobotViewModel(repo)
+        runCurrent()
+        assertEquals(FleetStatus.ERROR_WITHOUT_DATA, vm.state.value.fleetStatus)
+        repo.observationFails = false
+        repo.snapshots.emit(Flota(listOf(robot), true))
+        vm.actualizar()
+        runCurrent()
+        assertEquals(FleetStatus.READY, vm.state.value.fleetStatus)
+        assertEquals(listOf(robot), vm.state.value.robots)
+    }
+
+    @Test fun operatorGuardOriginErrorsAndOperationResultsArePreserved() = runTest(dispatcher) {
+        val repo = Fake()
+        val gate = CompletableDeferred<Unit>()
+        repo.operator = { gate.await(); OperadorConOrigen(OperatorDto(1, "Demo", "demo"), "HTTPS público") }
+        val vm = RobotViewModel(repo)
+        vm.consultarOperador()
+        vm.consultarOperador()
+        runCurrent()
+        assertEquals(1, repo.operatorCalls)
+        assertTrue(vm.state.value.operatorLoading)
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals("HTTPS público: Demo (demo)", vm.state.value.operatorMessage)
+        assertFalse(vm.state.value.operatorLoading)
+        repo.operator = { error("offline") }
+        vm.consultarOperador()
+        runCurrent()
+        assertEquals("No se pudo consultar el operador.", vm.state.value.operatorMessage)
+        repo.operator = { OperadorConOrigen(OperatorDto(1, "Demo", "demo"), "Mock local") }
+        vm.consultarOperador()
+        runCurrent()
+        assertEquals("Mock local: Demo (demo)", vm.state.value.operatorMessage)
+        vm.solicitar("R01")
+        runCurrent()
+        assertEquals("R01", repo.requested)
+        assertEquals("Operación completada", vm.state.value.result)
+        repo.reply = OperationReply(false, "no")
+        vm.solicitar("R01")
+        runCurrent()
+        assertEquals("Solicitud rechazada", vm.state.value.result)
+    }
+}
