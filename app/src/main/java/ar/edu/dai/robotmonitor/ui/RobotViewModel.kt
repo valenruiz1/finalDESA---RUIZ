@@ -20,7 +20,7 @@ data class RobotUiState(
     val initialized: Boolean = false,
     val refreshing: Boolean = false,
     val fleetError: Boolean = false,
-    val result: String = "Sin solicitudes",
+    val operations: Map<String, OperationState> = emptyMap(),
     val search: String = "",
     val onlyCritical: Boolean = false,
     val operatorLoading: Boolean = false,
@@ -49,7 +49,10 @@ data class RobotUiState(
         }
 }
 
-class RobotViewModel(private val repository: RobotRepository) : ViewModel() {
+class RobotViewModel(
+    private val repository: RobotRepository,
+    private val now: () -> Long = System::currentTimeMillis
+) : ViewModel() {
     private val _state = MutableStateFlow(RobotUiState())
     val state: StateFlow<RobotUiState> = _state.asStateFlow()
 
@@ -120,18 +123,32 @@ class RobotViewModel(private val repository: RobotRepository) : ViewModel() {
     }
 
     fun solicitar(id: String) {
+        val snapshot = _state.value
+        if (snapshot.operations[id]?.status == OperationStatus.IN_FLIGHT) return
+        val reason = operationBlockReason(snapshot.robots.find { it.id == id }, snapshot.operations[id], now())
+        if (reason != null) {
+            registrarOperacion(id, OperationState(OperationStatus.BLOCKED, reason))
+            return
+        }
+        registrarOperacion(id, OperationState(OperationStatus.IN_FLIGHT, "Solicitud en curso..."))
         viewModelScope.launch {
-            _state.update { it.copy(result = "Enviando solicitud...") }
             try {
                 val reply = repository.solicitarOperacion(id)
-                _state.update {
-                    it.copy(result = if (reply.accepted) "Operación completada" else "Solicitud rechazada")
-                }
+                registrarOperacion(id, if (reply.accepted) {
+                    OperationState(OperationStatus.ACCEPTED, "Solicitud aceptada; no confirma ejecución física.")
+                } else {
+                    OperationState(OperationStatus.REJECTED, "Solicitud rechazada explícitamente.")
+                })
             } catch (e: CancellationException) {
+                registrarOperacion(id, OperationState(OperationStatus.UNKNOWN, "Resultado desconocido: espera cancelada."))
                 throw e
             } catch (e: Exception) {
-                _state.update { it.copy(result = "Solicitud rechazada") }
+                registrarOperacion(id, OperationState(OperationStatus.UNKNOWN, "Resultado desconocido por falla de comunicación."))
             }
         }
+    }
+
+    private fun registrarOperacion(id: String, operation: OperationState) {
+        _state.update { it.copy(operations = it.operations + (id to operation)) }
     }
 }

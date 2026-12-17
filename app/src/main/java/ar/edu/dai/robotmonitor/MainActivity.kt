@@ -22,6 +22,12 @@ import ar.edu.dai.robotmonitor.data.RemoteRobotRepository
 import ar.edu.dai.robotmonitor.local.RobotDatabase
 import ar.edu.dai.robotmonitor.ui.RobotUiState
 import ar.edu.dai.robotmonitor.ui.RobotViewModel
+import ar.edu.dai.robotmonitor.ui.OperationState
+import ar.edu.dai.robotmonitor.ui.operationBlockReason
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
     private val viewModel: RobotViewModel by viewModels {
@@ -61,6 +67,15 @@ fun RobotScreen(
     onOperation: (String) -> Unit
 ) {
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val now by produceState(System.currentTimeMillis(), lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                value = System.currentTimeMillis()
+                delay(250)
+            }
+        }
+    }
     Scaffold { innerPadding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(innerPadding),
@@ -99,19 +114,18 @@ fun RobotScreen(
                     modifier = Modifier.fillMaxWidth()) { Text("Actualizar") }
                 if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
                 Text(state.message, style = MaterialTheme.typography.bodyMedium)
-                Text("Resultado: ${state.result}", style = MaterialTheme.typography.bodyMedium)
             }
             val visible = state.visibleRobots
             item { Text("Robots: ${visible.size}", style = MaterialTheme.typography.titleMedium) }
             items(visible, key = { it.id }) { robot ->
-                RobotCard(robot, onOperation = { onOperation(robot.id) })
+                RobotCard(robot, state.operations[robot.id], now, onOperation = { onOperation(robot.id) })
             }
         }
     }
 }
 
 @Composable
-private fun RobotCard(robot: RobotDto, onOperation: () -> Unit) {
+private fun RobotCard(robot: RobotDto, operation: OperationState?, now: Long, onOperation: () -> Unit) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Text("${robot.id} · ${robot.name}", style = MaterialTheme.typography.titleMedium)
@@ -119,11 +133,14 @@ private fun RobotCard(robot: RobotDto, onOperation: () -> Unit) {
             Text("Batería: ${robot.battery}% · Estado: ${robot.status}")
             LinearProgressIndicator(progress = (robot.battery / 100f).coerceIn(0f, 1f),
                 modifier = Modifier.fillMaxWidth())
-            val seconds = ((System.currentTimeMillis() - robot.updatedAt) / 1000L).coerceAtLeast(0)
-            Text("Antigüedad al renderizar: ${seconds}s", style = MaterialTheme.typography.bodySmall)
-            Button(onClick = onOperation, modifier = Modifier.fillMaxWidth()) {
+            val seconds = ((now - robot.updatedAt) / 1000L).coerceAtLeast(0)
+            Text("Antigüedad: ${seconds}s", style = MaterialTheme.typography.bodySmall)
+            val reason = operationBlockReason(robot, operation, now)
+            Text(reason ?: "Disponible para solicitar", style = MaterialTheme.typography.bodySmall)
+            Button(onClick = onOperation, enabled = reason == null, modifier = Modifier.fillMaxWidth()) {
                 Text("Solicitar operación")
             }
+            Text(operation?.message ?: "Sin solicitudes", style = MaterialTheme.typography.bodySmall)
         }
     }
 }

@@ -33,8 +33,145 @@ class RobotViewModelTest {
             emitAll(snapshots)
         }
         override suspend fun actualizarFlota() { calls++; refresh() }
-        override suspend fun solicitarOperacion(id: String): OperationReply { requested = id; return reply }
+        val posts = mutableListOf<String>()
+        var operation: suspend () -> OperationReply = { reply }
+        override suspend fun solicitarOperacion(id: String): OperationReply {
+            requested = id
+            posts.add(id)
+            return operation()
+        }
         override suspend fun consultarOperador(): OperadorConOrigen { operatorCalls++; return operator() }
+    }
+
+    @Test fun invalidActionsNeverPost() = runTest(dispatcher) {
+        for ((invalid, reason) in listOf(
+            robot.copy(status = "WORKING") to "Requiere estado IDLE (actual: WORKING).",
+            robot.copy(status = "ERROR") to "Requiere estado IDLE (actual: ERROR).",
+            robot.copy(battery = 19) to "Requiere batería de al menos 20%.",
+            robot.copy(updatedAt = 122L) to "Telemetría vencida: supera los 30 segundos."
+        )) {
+            val repo = Fake()
+            repo.snapshots.emit(Flota(listOf(invalid), true))
+            val vm = RobotViewModel(repo) { 30_123L }
+            runCurrent()
+            vm.solicitar(invalid.id)
+            runCurrent()
+            assertTrue(repo.posts.isEmpty())
+            assertEquals(OperationState(OperationStatus.BLOCKED, reason), vm.state.value.operations[invalid.id])
+            assertEquals(listOf(invalid), vm.state.value.robots)
+            assertEquals(1, repo.calls)
+        }
+        val repo = Fake()
+        val vm = RobotViewModel(repo) { 30_123L }
+        runCurrent()
+        vm.solicitar("removed")
+        runCurrent()
+        assertTrue(repo.posts.isEmpty())
+        assertEquals("Robot no disponible en la flota actual.", vm.state.value.operations["removed"]?.message)
+    }
+
+    @Test fun boundaryAndStaleCapturedEligibilityAreRevalidated() = runTest(dispatcher) {
+        val repo = Fake()
+        val eligible = robot.copy(battery = 20)
+        repo.snapshots.emit(Flota(listOf(eligible), true))
+        var now = 30_123L
+        val vm = RobotViewModel(repo) { now }
+        runCurrent()
+        assertNull(operationBlockReason(eligible, null, now))
+        vm.solicitar(robot.id)
+        runCurrent()
+        assertEquals(listOf(robot.id), repo.posts)
+        assertEquals(OperationStatus.ACCEPTED, vm.state.value.operations[robot.id]?.status)
+        now++
+        vm.solicitar(robot.id)
+        runCurrent()
+        assertEquals(1, repo.posts.size)
+        now--
+        repo.snapshots.emit(Flota(listOf(eligible.copy(status = "WORKING")), true))
+        runCurrent()
+        vm.solicitar(robot.id)
+        runCurrent()
+        assertEquals(1, repo.posts.size)
+        repo.snapshots.emit(Flota(emptyList(), true))
+        runCurrent()
+        vm.solicitar(robot.id)
+        runCurrent()
+        assertEquals(1, repo.posts.size)
+        assertEquals("Robot no disponible en la flota actual.", vm.state.value.operations[robot.id]?.message)
+    }
+
+    @Test fun immediateAndSuspendedDuplicatesKeepPerRobotLock() = runTest(dispatcher) {
+        val repo = Fake()
+        val gate = CompletableDeferred<OperationReply>()
+        repo.operation = { gate.await() }
+        repo.snapshots.emit(Flota(listOf(robot, robot.copy(id = "R02")), true))
+        val vm = RobotViewModel(repo) { 123L }
+        runCurrent()
+        vm.solicitar("R01")
+        val inFlight = vm.state.value.operations["R01"]
+        assertEquals(OperationStatus.IN_FLIGHT, inFlight?.status)
+        vm.solicitar("R01")
+        assertEquals(inFlight, vm.state.value.operations["R01"])
+        assertTrue(repo.posts.isEmpty())
+        vm.solicitar("R02")
+        runCurrent()
+        vm.solicitar("R01")
+        runCurrent()
+        assertEquals(inFlight, vm.state.value.operations["R01"])
+        assertEquals(listOf("R01", "R02"), repo.posts)
+        gate.complete(OperationReply(true, "ok"))
+        runCurrent()
+        assertTrue(vm.state.value.operations.values.all { it.status == OperationStatus.ACCEPTED })
+    }
+
+    @Test fun outcomesSurviveQueriesAndRecoveryWithoutAutomaticPosts() = runTest(dispatcher) {
+        val repo = Fake()
+        repo.snapshots.emit(Flota(listOf(robot), true))
+        val vm = RobotViewModel(repo) { 123L }
+        runCurrent()
+        assertTrue(repo.posts.isEmpty())
+        for ((reply, expected) in listOf(
+            OperationReply(true, "ok") to OperationState(OperationStatus.ACCEPTED, "Solicitud aceptada; no confirma ejecución física."),
+            OperationReply(false, "no") to OperationState(OperationStatus.REJECTED, "Solicitud rechazada explícitamente."),
+            null to OperationState(OperationStatus.UNKNOWN, "Resultado desconocido por falla de comunicación.")
+        )) {
+            repo.operation = { reply ?: throw java.io.IOException("offline") }
+            vm.solicitar(robot.id)
+            runCurrent()
+            assertEquals(expected, vm.state.value.operations[robot.id])
+            val posts = repo.posts.toList()
+            vm.filtrarCriticos(true)
+            vm.buscar("missing")
+            repo.refresh = { throw java.io.IOException("offline") }
+            vm.actualizar()
+            runCurrent()
+            repo.refresh = { repo.snapshots.emit(Flota(listOf(robot.copy(name = "Nuevo")), true)) }
+            vm.actualizar()
+            runCurrent()
+            vm.filtrarCriticos(false)
+            vm.buscar("")
+            assertEquals(expected, vm.state.value.operations[robot.id])
+            assertEquals(posts, repo.posts)
+        }
+        val posts = repo.posts.toList()
+        val reconstructed = RobotViewModel(repo) { 123L }
+        runCurrent()
+        assertEquals(posts, repo.posts)
+        assertTrue(reconstructed.state.value.operations.isEmpty())
+    }
+
+    @Test fun cancellationDoesNotBecomeExplicitRejection() = runTest(dispatcher) {
+        val repo = Fake()
+        repo.snapshots.emit(Flota(listOf(robot), true))
+        val cancellation = CancellationException("cancelled")
+        repo.operation = { throw cancellation }
+        val vm = RobotViewModel(repo) { 123L }
+        runCurrent()
+        vm.solicitar(robot.id)
+        runCurrent()
+        assertEquals(listOf(robot.id), repo.posts)
+        assertEquals(OperationStatus.UNKNOWN, vm.state.value.operations[robot.id]?.status)
+        assertEquals("Resultado desconocido: espera cancelada.", vm.state.value.operations[robot.id]?.message)
     }
 
     @Test fun criticalFilterUsesStrictBatteryOrErrorAndTogglesLocally() = runTest(dispatcher) {
@@ -191,7 +328,7 @@ class RobotViewModelTest {
         assertEquals(listOf(robot), vm.state.value.robots)
     }
 
-    @Test fun operatorGuardOriginErrorsAndOperationResultsArePreserved() = runTest(dispatcher) {
+    @Test fun operatorGuardOriginAndErrorsArePreserved() = runTest(dispatcher) {
         val repo = Fake()
         val gate = CompletableDeferred<Unit>()
         repo.operator = { gate.await(); OperadorConOrigen(OperatorDto(1, "Demo", "demo"), "HTTPS público") }
@@ -213,13 +350,5 @@ class RobotViewModelTest {
         vm.consultarOperador()
         runCurrent()
         assertEquals("Mock local: Demo (demo)", vm.state.value.operatorMessage)
-        vm.solicitar("R01")
-        runCurrent()
-        assertEquals("R01", repo.requested)
-        assertEquals("Operación completada", vm.state.value.result)
-        repo.reply = OperationReply(false, "no")
-        vm.solicitar("R01")
-        runCurrent()
-        assertEquals("Solicitud rechazada", vm.state.value.result)
     }
 }
