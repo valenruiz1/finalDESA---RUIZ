@@ -41,6 +41,7 @@ class MainActivity : ComponentActivity() {
                 RobotScreen(
                     state = state,
                     onSearch = viewModel::buscar,
+                    onCriticalFilter = viewModel::filtrarCriticos,
                     onRefresh = viewModel::actualizar,
                     onOperatorQuery = viewModel::consultarOperador,
                     onOperation = viewModel::solicitar
@@ -54,6 +55,7 @@ class MainActivity : ComponentActivity() {
 fun RobotScreen(
     state: RobotUiState,
     onSearch: (String) -> Unit,
+    onCriticalFilter: (Boolean) -> Unit,
     onRefresh: () -> Unit,
     onOperatorQuery: () -> Unit,
     onOperation: (String) -> Unit
@@ -84,6 +86,13 @@ fun RobotScreen(
                 OutlinedTextField(value = state.search, onValueChange = onSearch,
                     label = { Text("Buscar por nombre o ID") }, singleLine = true,
                     modifier = Modifier.fillMaxWidth())
+            }
+            item {
+                FilterChip(
+                    selected = state.onlyCritical,
+                    onClick = { onCriticalFilter(!state.onlyCritical) },
+                    label = { Text("Solo críticos") }
+                )
             }
             item {
                 Button(onClick = onRefresh, enabled = !state.loading,

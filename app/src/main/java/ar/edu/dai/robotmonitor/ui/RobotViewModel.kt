@@ -22,6 +22,7 @@ data class RobotUiState(
     val fleetError: Boolean = false,
     val result: String = "Sin solicitudes",
     val search: String = "",
+    val onlyCritical: Boolean = false,
     val operatorLoading: Boolean = false,
     val operatorMessage: String = "Sin consulta"
 ) {
@@ -43,7 +44,8 @@ data class RobotUiState(
 
     val visibleRobots: List<RobotDto>
         get() = robots.filter {
-            it.name.contains(search, ignoreCase = true) || it.id.contains(search, ignoreCase = true)
+            (it.name.contains(search, ignoreCase = true) || it.id.contains(search, ignoreCase = true)) &&
+                (!onlyCritical || it.status == "ERROR" || it.battery < 20)
         }
 }
 
@@ -77,6 +79,10 @@ class RobotViewModel(private val repository: RobotRepository) : ViewModel() {
 
     fun buscar(search: String) {
         _state.update { it.copy(search = search) }
+    }
+
+    fun filtrarCriticos(onlyCritical: Boolean) {
+        _state.update { it.copy(onlyCritical = onlyCritical) }
     }
 
     fun actualizar() {

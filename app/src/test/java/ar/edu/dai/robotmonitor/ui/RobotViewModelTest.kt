@@ -37,6 +37,77 @@ class RobotViewModelTest {
         override suspend fun consultarOperador(): OperadorConOrigen { operatorCalls++; return operator() }
     }
 
+    @Test fun criticalFilterUsesStrictBatteryOrErrorAndTogglesLocally() = runTest(dispatcher) {
+        val fleet = listOf(
+            robot.copy(id = "R01", battery = 19),
+            robot.copy(id = "R02", battery = 20),
+            robot.copy(id = "R03", battery = 80, status = "ERROR")
+        )
+        val repo = Fake()
+        repo.snapshots.emit(Flota(fleet, true))
+        val vm = RobotViewModel(repo)
+        runCurrent()
+        assertFalse(vm.state.value.onlyCritical)
+        assertEquals(listOf("R01", "R02", "R03"), vm.state.value.visibleRobots.map { it.id })
+        vm.filtrarCriticos(true)
+        runCurrent()
+        assertTrue(vm.state.value.onlyCritical)
+        assertEquals(listOf("R01", "R03"), vm.state.value.visibleRobots.map { it.id })
+        assertEquals(2, vm.state.value.visibleRobots.size)
+        assertEquals(fleet, vm.state.value.robots)
+        vm.filtrarCriticos(false)
+        runCurrent()
+        assertFalse(vm.state.value.onlyCritical)
+        assertEquals(listOf("R01", "R02", "R03"), vm.state.value.visibleRobots.map { it.id })
+        assertEquals(3, vm.state.value.visibleRobots.size)
+        assertEquals(fleet, vm.state.value.robots)
+        assertEquals(1, repo.calls)
+        assertEquals(0, repo.operatorCalls)
+        assertEquals("", repo.requested)
+    }
+
+    @Test fun criticalFilterCombinesSearchAndReactsToFleetUpdates() = runTest(dispatcher) {
+        val fleet = listOf(robot, robot.copy(id = "R02", name = "Nexo", battery = 19))
+        val repo = Fake()
+        repo.snapshots.emit(Flota(fleet, true))
+        val vm = RobotViewModel(repo)
+        runCurrent()
+        for (critical in listOf(false, true)) {
+            vm.filtrarCriticos(critical)
+            for ((search, ids) in listOf(
+                "aTlAs" to if (critical) emptyList() else listOf("R01"),
+                "r01" to if (critical) emptyList() else listOf("R01"),
+                "nExO" to listOf("R02"),
+                "r02" to listOf("R02"),
+                "missing" to emptyList()
+            )) {
+                vm.buscar(search)
+                assertEquals(ids, vm.state.value.visibleRobots.map { it.id })
+                assertEquals(ids.size, vm.state.value.visibleRobots.size)
+                assertEquals(fleet, vm.state.value.robots)
+            }
+        }
+        vm.buscar("aTlAs")
+        val updated = listOf(robot.copy(battery = 10), fleet[1].copy(battery = 20))
+        repo.snapshots.emit(Flota(updated, true))
+        runCurrent()
+        assertTrue(vm.state.value.onlyCritical)
+        assertEquals("aTlAs", vm.state.value.search)
+        assertEquals(listOf("R01"), vm.state.value.visibleRobots.map { it.id })
+        vm.buscar("")
+        assertEquals(listOf("R01"), vm.state.value.visibleRobots.map { it.id })
+        assertEquals(1, vm.state.value.visibleRobots.size)
+        assertEquals(updated, vm.state.value.robots)
+        repo.snapshots.emit(Flota(emptyList(), true))
+        runCurrent()
+        assertTrue(vm.state.value.onlyCritical)
+        assertTrue(vm.state.value.visibleRobots.isEmpty())
+        assertTrue(vm.state.value.robots.isEmpty())
+        assertEquals(1, repo.calls)
+        assertEquals(0, repo.operatorCalls)
+        assertEquals("", repo.requested)
+    }
+
     @Test fun failedRefreshKeepsLastFleet() = runTest(dispatcher) {
         val repo = Fake()
         repo.snapshots.emit(Flota(listOf(robot), true))
