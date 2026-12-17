@@ -3,6 +3,7 @@ package ar.edu.dai.robotmonitor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -14,87 +15,48 @@ import androidx.compose.ui.unit.dp
 import ar.edu.dai.robotmonitor.mock.MockSettings
 import ar.edu.dai.robotmonitor.remote.ApiClient
 import ar.edu.dai.robotmonitor.remote.RobotDto
-import ar.edu.dai.robotmonitor.mock.OperatorSource
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import ar.edu.dai.robotmonitor.data.RemoteRobotRepository
+import ar.edu.dai.robotmonitor.ui.RobotUiState
+import ar.edu.dai.robotmonitor.ui.RobotViewModel
 
 class MainActivity : ComponentActivity() {
+    private val viewModel: RobotViewModel by viewModels {
+        viewModelFactory {
+            initializer {
+                val settings = MockSettings(applicationContext)
+                RobotViewModel(RemoteRobotRepository(ApiClient(settings)))
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val settings = MockSettings(applicationContext)
-        val client = ApiClient(settings)
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFF174C72))) {
-                RobotScreen(client)
+                val state by viewModel.state.collectAsStateWithLifecycle()
+                RobotScreen(
+                    state = state,
+                    onSearch = viewModel::buscar,
+                    onRefresh = viewModel::actualizar,
+                    onOperatorQuery = viewModel::consultarOperador,
+                    onOperation = viewModel::solicitar
+                )
             }
         }
     }
 }
 
-// Implementación inicial deliberadamente incompleta. Refactorizar sin alterar el mock.
 @Composable
-fun RobotScreen(client: ApiClient) {
-    var robots by remember { mutableStateOf(emptyList<RobotDto>()) }
-    var loading by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf("Sin información") }
-    var result by remember { mutableStateOf("Sin solicitudes") }
-    var search by remember { mutableStateOf("") }
-    val scope = rememberCoroutineScope()
-    var operatorLoading by remember { mutableStateOf(false) }
-    var operatorMessage by remember { mutableStateOf("Sin consulta") }
-
-    // GET auxiliar. Al refactorizar, mover el acceso a datos fuera de Compose.
-    fun consultarOperador() {
-        if (operatorLoading) return
-        operatorLoading = true
-        scope.launch {
-            operatorMessage = "Consultando operador..."
-            try {
-                val publico = client.operatorSource() == OperatorSource.PUBLIC
-                val origen = if (publico) "HTTPS público" else "Mock local"
-                val api = if (publico) client.publicOperator else client.mockOperator
-                val ficha = api.consultarOperador()
-                operatorMessage = "$origen: ${ficha.name} (${ficha.username})"
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                operatorMessage = "No se pudo consultar el operador."
-            } finally {
-                operatorLoading = false
-            }
-        }
-    }
-
-    suspend fun actualizar() {
-        loading = true
-        try {
-            robots = client.api.obtenerRobots()
-            message = "Consulta finalizada"
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            robots = emptyList()
-            message = "Sin robots"
-        } finally {
-            loading = false
-        }
-    }
-
-    fun solicitar(id: String) {
-        scope.launch {
-            result = "Enviando solicitud..."
-            try {
-                val reply = client.api.solicitarOperacion(id)
-                result = if (reply.accepted) "Operación completada" else "Solicitud rechazada"
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                result = "Solicitud rechazada"
-            }
-        }
-    }
-
-    LaunchedEffect(Unit) { actualizar() }
+fun RobotScreen(
+    state: RobotUiState,
+    onSearch: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onOperatorQuery: () -> Unit,
+    onOperation: (String) -> Unit
+) {
 
     Scaffold { innerPadding ->
         LazyColumn(
@@ -110,29 +72,29 @@ fun RobotScreen(client: ApiClient) {
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Text("Operador", style = MaterialTheme.typography.titleSmall)
-                        OutlinedButton(onClick = { consultarOperador() },
-                            enabled = !operatorLoading) { Text("Consultar operador") }
-                        if (operatorLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
-                        Text(operatorMessage, style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton(onClick = onOperatorQuery,
+                            enabled = !state.operatorLoading) { Text("Consultar operador") }
+                        if (state.operatorLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                        Text(state.operatorMessage, style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
             item {
-                OutlinedTextField(value = search, onValueChange = { search = it },
+                OutlinedTextField(value = state.search, onValueChange = onSearch,
                     label = { Text("Buscar por nombre o ID") }, singleLine = true,
                     modifier = Modifier.fillMaxWidth())
             }
             item {
-                Button(onClick = { scope.launch { actualizar() } }, enabled = !loading,
+                Button(onClick = onRefresh, enabled = !state.loading,
                     modifier = Modifier.fillMaxWidth()) { Text("Actualizar") }
-                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-                Text(message, style = MaterialTheme.typography.bodyMedium)
-                Text("Resultado: $result", style = MaterialTheme.typography.bodyMedium)
+                if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text(state.message, style = MaterialTheme.typography.bodyMedium)
+                Text("Resultado: ${state.result}", style = MaterialTheme.typography.bodyMedium)
             }
-            val visible = robots.filter { it.name.contains(search, ignoreCase = true) || it.id.contains(search, ignoreCase = true) }
+            val visible = state.visibleRobots
             item { Text("Robots: ${visible.size}", style = MaterialTheme.typography.titleMedium) }
             items(visible, key = { it.id }) { robot ->
-                RobotCard(robot, onOperation = { solicitar(robot.id) })
+                RobotCard(robot, onOperation = { onOperation(robot.id) })
             }
         }
     }
